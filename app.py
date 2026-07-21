@@ -9,7 +9,22 @@ button), which is why all the logic lives inside the `if st.button(...)`
 block below.
 """
 
+import os
+
 import streamlit as st
+
+# On Streamlit Cloud, secrets you enter in the dashboard are only
+# exposed through st.secrets -- NOT automatically as environment
+# variables. agent.py reads keys via os.environ (so it also works when
+# run locally via .env), so we copy st.secrets into os.environ here,
+# before agent.py is imported. Locally there's no secrets.toml file, so
+# st.secrets raises instead of just being empty -- that's expected when
+# running locally, since .env covers local dev instead.
+try:
+    for key, value in st.secrets.items():
+        os.environ.setdefault(key, str(value))
+except st.errors.StreamlitSecretNotFoundError:
+    pass
 
 from agent import LOCATION, ask_agent, build_prompt, set_location
 
