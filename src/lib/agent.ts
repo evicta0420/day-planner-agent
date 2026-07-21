@@ -1,11 +1,12 @@
 // Day Planner Agent -- core logic (TypeScript port of agent.py).
 //
-// Rung 1 (TypeScript): One Tool.
-// Claude can now decide, on its own, whether it needs to check the
-// weather before answering. We give it a get_weather tool; Claude reads
-// the user's question and chooses whether to call it. Just like the
-// Python version's Rung 1, this handles exactly one tool round-trip --
-// the real repeatable loop comes in Rung 2.
+// Rung 2 (TypeScript): The Loop.
+// Two upgrades from Rung 1:
+// 1. The tool-calling logic is now a real loop -- it keeps running as
+//    long as Claude keeps asking for tools, instead of assuming exactly
+//    one round-trip.
+// 2. The user's mood/energy/social/budget/time window are now real
+//    inputs (buildPrompt), combined with today's actual date.
 
 import Anthropic from "@anthropic-ai/sdk";
 
@@ -73,55 +74,84 @@ const weatherTool: Anthropic.Tool = {
   },
 };
 
+// TOOLS lists every tool Claude is allowed to call. TOOL_FUNCTIONS maps
+// each tool's name to the real function that runs it -- each one takes
+// the tool's raw `input` object (whatever Claude decided to pass) and
+// returns a string. Right now there's only one of each; this is the
+// shape we'll keep adding to in Rung 3 (events, places) without
+// changing the loop logic below.
+const TOOLS: Anthropic.Tool[] = [weatherTool];
+const TOOL_FUNCTIONS: Record<string, (input: Record<string, unknown>) => Promise<string>> = {
+  get_weather: getWeather,
+};
+
+export function buildPrompt(
+  mood: string,
+  energy: string,
+  social: string,
+  budget: string,
+  timeWindow: string
+): string {
+  const today = new Date().toLocaleDateString("en-US", {
+    weekday: "long",
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+  }); // e.g. "Monday, July 20, 2026"
+  return (
+    `Today is ${today}. Help me plan my day.\n` +
+    `Mood: ${mood}\n` +
+    `Energy level: ${energy}\n` +
+    `Solo or social: ${social}\n` +
+    `Budget: ${budget}\n` +
+    `Available time window: ${timeWindow}\n`
+  );
+}
+
 export async function askAgent(userMessage: string): Promise<string> {
   const messages: Anthropic.MessageParam[] = [{ role: "user", content: userMessage }];
 
-  // First call: Claude sees the question + the tool description, and
-  // decides whether it needs to call the tool.
-  let response = await client.messages.create({
-    model: "claude-haiku-4-5-20251001",
-    max_tokens: 500,
-    tools: [weatherTool],
-    messages,
-  });
+  // The agent loop: keep going as long as Claude keeps asking for tools.
+  while (true) {
+    const response = await client.messages.create({
+      model: "claude-haiku-4-5-20251001",
+      max_tokens: 800,
+      tools: TOOLS,
+      messages,
+    });
 
-  // stop_reason tells us WHY Claude stopped generating.
-  // "tool_use" means: "I want to call a tool before I finish answering."
-  // Anything else (e.g. "end_turn") means Claude is done -- no loop needed.
-  if (response.stop_reason === "tool_use") {
-    // Add Claude's tool request to the conversation history.
+    // stop_reason tells us WHY Claude stopped generating. Anything
+    // other than "tool_use" means Claude is done -- exit the loop and
+    // return its answer.
+    if (response.stop_reason !== "tool_use") {
+      const block = response.content[0];
+      return block.type === "text" ? block.text : "";
+    }
+
+    // Claude wants at least one tool run. Record its request in the
+    // conversation history first.
     messages.push({ role: "assistant", content: response.content });
 
-    // Find the tool_use block and actually run the real function.
+    // A single response can ask for more than one tool call (e.g.
+    // weather AND events in the same turn), so we handle all of them
+    // before looping back to Claude.
+    const toolResults: Anthropic.ToolResultBlockParam[] = [];
     for (const block of response.content) {
-      if (block.type === "tool_use" && block.name === "get_weather") {
-        const result = await getWeather();
-
-        // Send the real result back to Claude as a "tool_result".
-        messages.push({
-          role: "user",
-          content: [
-            {
-              type: "tool_result",
-              tool_use_id: block.id,
-              content: result,
-            },
-          ],
+      if (block.type === "tool_use") {
+        const toolFunction = TOOL_FUNCTIONS[block.name];
+        const result = await toolFunction(block.input as Record<string, unknown>);
+        toolResults.push({
+          type: "tool_result",
+          tool_use_id: block.id,
+          content: result,
         });
       }
     }
+    messages.push({ role: "user", content: toolResults });
 
-    // Second call: Claude now has the weather data and writes its
-    // actual answer. This is where it STOPS -- we don't check
-    // stop_reason again because Rung 1 only allows one tool round-trip.
-    response = await client.messages.create({
-      model: "claude-haiku-4-5-20251001",
-      max_tokens: 500,
-      tools: [weatherTool],
-      messages,
-    });
+    // Loop back: Claude sees the tool result(s) and decides again --
+    // ask for another tool, or finish. We don't know in advance how
+    // many times this will happen, which is why it's a `while (true)`
+    // instead of a fixed number of steps.
   }
-
-  const block = response.content[0];
-  return block.type === "text" ? block.text : "";
 }

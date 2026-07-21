@@ -1,12 +1,15 @@
-// Temporary test route for Rung 1 -- hardcoded question, same as the
-// Python Rung 1 test ("Should I go outside today?"). This will grow
-// into the real /api/plan endpoint the frontend form calls, once we
-// get to Rung 2 (real inputs) and beyond.
+// The real /api/plan endpoint -- the frontend form POSTs mood/energy/
+// social/budget/timeWindow here as JSON, we build the prompt and run
+// the agent loop, and return the finished plan as text.
 
 import { NextResponse } from "next/server";
-import { askAgent } from "@/lib/agent";
+import { askAgent, buildPrompt } from "@/lib/agent";
 
-export async function GET() {
-  const answer = await askAgent("Should I go outside today?");
+export async function POST(request: Request) {
+  const { mood, energy, social, budget, timeWindow } = await request.json();
+
+  const prompt = buildPrompt(mood, energy, social, budget, timeWindow);
+  const answer = await askAgent(prompt);
+
   return NextResponse.json({ answer });
 }
