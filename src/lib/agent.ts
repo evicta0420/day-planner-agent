@@ -82,12 +82,38 @@ async function getWeather(location: Location): Promise<string> {
   url.searchParams.set("latitude", String(location.latitude));
   url.searchParams.set("longitude", String(location.longitude));
   url.searchParams.set("current", "temperature_2m,weather_code");
+  // The time window isn't always "right now" -- someone planning "this
+  // weekend" needs THAT day's weather, not today's. A short daily
+  // forecast lets Claude ground the plan in the right day instead of
+  // only ever having today's conditions to go on.
+  url.searchParams.set("daily", "weather_code,temperature_2m_max,temperature_2m_min");
+  url.searchParams.set("forecast_days", "7");
   url.searchParams.set("temperature_unit", "fahrenheit");
+  url.searchParams.set("timezone", "auto");
 
   const response = await fetch(url);
   const data = await response.json();
-  const condition = WEATHER_CODES[data.current.weather_code] ?? "unknown conditions";
-  return `${location.label}: ${data.current.temperature_2m}°F, ${condition}.`;
+  const currentCondition = WEATHER_CODES[data.current.weather_code] ?? "unknown conditions";
+
+  const dailyLines = data.daily.time
+    .map((dateStr: string, i: number) => {
+      // Parsing "YYYY-MM-DD" alone is treated as UTC midnight by JS,
+      // which can roll back to the previous day in negative-UTC-offset
+      // timezones -- anchoring to noon avoids that.
+      const dayLabel = new Date(`${dateStr}T12:00:00`).toLocaleDateString("en-US", {
+        weekday: "long",
+        month: "short",
+        day: "numeric",
+      });
+      const condition = WEATHER_CODES[data.daily.weather_code[i]] ?? "unknown conditions";
+      return `${dayLabel}: high ${data.daily.temperature_2m_max[i]}°F / low ${data.daily.temperature_2m_min[i]}°F, ${condition}`;
+    })
+    .join("\n");
+
+  return (
+    `${location.label} -- current conditions: ${data.current.temperature_2m}°F, ${currentCondition}.\n` +
+    `7-day outlook:\n${dailyLines}`
+  );
 }
 
 // This is how we *describe* the tool to Claude -- name, plain-English
@@ -97,10 +123,11 @@ async function getWeather(location: Location): Promise<string> {
 const weatherTool: Anthropic.Tool = {
   name: "get_weather",
   description:
-    "Get the current weather for the user's location for today " +
-    "(see their message for which city/place that is). Use this " +
-    "whenever the user asks about weather, whether to go outside, " +
-    "or anything that depends on current conditions.",
+    "Get current conditions AND a 7-day forecast for the user's " +
+    "location (see their message for which city/place that is). If " +
+    "the user's time window is a future day (e.g. 'this weekend', " +
+    "'Saturday'), use the forecast for THAT day, not current " +
+    "conditions. Use this whenever the plan depends on weather.",
   input_schema: {
     type: "object",
     properties: {},
@@ -115,15 +142,32 @@ async function searchEvents(input: { query: string }): Promise<string> {
       api_key: process.env.TAVILY_API_KEY,
       query: input.query,
       max_results: 5,
+      // Tavily can return images related to the search alongside the
+      // text results. It doesn't map a specific image to a specific
+      // result, so we pass the whole list through and let Claude match
+      // an image to an event by title/description when it fills out
+      // deliver_plan -- same way a person would eyeball search results.
+      include_images: true,
+      include_image_descriptions: true,
     }),
   });
   const data = await response.json();
   const results: { title: string; content: string; url: string }[] = data.results ?? [];
   if (results.length === 0) return "No events found for that search.";
 
-  return results
+  const resultLines = results
     .map((r) => `- ${r.title}: ${r.content.slice(0, 200).replace(/\n/g, " ")}... (${r.url})`)
     .join("\n");
+
+  const images: { url: string; description?: string }[] = data.images ?? [];
+  if (images.length === 0) return resultLines;
+
+  const imageLines = images
+    .slice(0, 5)
+    .map((img) => `- ${img.description ?? "(no description)"}: ${img.url}`)
+    .join("\n");
+
+  return `${resultLines}\n\nPossibly related images (match by description to the event above):\n${imageLines}`;
 }
 
 // Unlike get_weather, this tool takes a real input: "query". Claude
@@ -150,6 +194,16 @@ const eventsTool: Anthropic.Tool = {
   },
 };
 
+type GooglePlace = {
+  displayName?: { text: string };
+  formattedAddress?: string;
+  rating?: number;
+  userRatingCount?: number;
+  priceLevel?: string;
+  currentOpeningHours?: { openNow?: boolean };
+  googleMapsUri?: string;
+};
+
 async function findPlaces(input: { query: string }, location: Location): Promise<string> {
   const response = await fetch("https://places.googleapis.com/v1/places:searchText", {
     method: "POST",
@@ -158,8 +212,15 @@ async function findPlaces(input: { query: string }, location: Location): Promise
       "X-Goog-Api-Key": process.env.GOOGLE_PLACES_API_KEY ?? "",
       // The new Places API requires you to explicitly list which
       // fields you want back -- it doesn't return everything by
-      // default the way the legacy API did.
-      "X-Goog-FieldMask": "places.displayName,places.formattedAddress,places.rating",
+      // default the way the legacy API did. Asking for more fields here
+      // costs nothing extra (still one request) and gives Claude enough
+      // detail to fill out a rich deliver_plan stop: review count and
+      // price level to gauge quality/cost, open-now so it doesn't send
+      // someone somewhere closed, and a real Google Maps link.
+      "X-Goog-FieldMask":
+        "places.displayName,places.formattedAddress,places.rating," +
+        "places.userRatingCount,places.priceLevel,places.currentOpeningHours.openNow," +
+        "places.googleMapsUri",
     },
     body: JSON.stringify({
       textQuery: input.query,
@@ -181,8 +242,7 @@ async function findPlaces(input: { query: string }, location: Location): Promise
     return `Places search failed: ${data.error.message ?? "unknown error"}`;
   }
 
-  const places: { displayName?: { text: string }; formattedAddress?: string; rating?: number }[] =
-    data.places ?? [];
+  const places: GooglePlace[] = data.places ?? [];
   if (places.length === 0) return "No places found for that search.";
 
   return places
@@ -190,7 +250,16 @@ async function findPlaces(input: { query: string }, location: Location): Promise
       const name = p.displayName?.text ?? "Unknown";
       const address = p.formattedAddress ?? "address unavailable";
       const rating = p.rating ?? "no rating";
-      return `- ${name} (${rating}⭐): ${address}`;
+      const reviewCount = p.userRatingCount ? `${p.userRatingCount} reviews` : "no review count";
+      const price = p.priceLevel ? `, price level: ${p.priceLevel}` : "";
+      const openNow =
+        p.currentOpeningHours?.openNow === true
+          ? "open now"
+          : p.currentOpeningHours?.openNow === false
+            ? "CLOSED now"
+            : "hours unknown";
+      const mapsLink = p.googleMapsUri ? ` | Maps: ${p.googleMapsUri}` : "";
+      return `- ${name} (${rating}⭐, ${reviewCount}${price}, ${openNow}): ${address}${mapsLink}`;
     })
     .join("\n");
 }
@@ -216,11 +285,97 @@ const placesTool: Anthropic.Tool = {
   },
 };
 
-const TOOLS: Anthropic.Tool[] = [weatherTool, eventsTool, placesTool];
+// The shape of one stop in the finished plan. Optional fields reflect
+// that not every stop has every detail -- an event from a web search
+// might not have a rating, a place from Google might not have an image.
+export type PlanStop = {
+  name: string;
+  time: string;
+  reason: string;
+  sourceType: "place" | "event";
+  address?: string;
+  mapsUrl?: string;
+  imageUrl?: string;
+  rating?: number;
+  openNow?: boolean;
+};
+
+export type DayPlan = {
+  reasoning: string;
+  stops: PlanStop[];
+  backup: {
+    name: string;
+    reason: string;
+    mapsUrl?: string;
+  };
+};
+
+// deliver_plan is not a "real" tool like the other three -- it doesn't
+// call an external API. Its only job is to give Claude a strict schema
+// to fill in as its FINAL answer, instead of writing free-text prose we'd
+// have to parse. When we see this tool called, we treat its `input`
+// directly as the finished DayPlan and stop the loop (see askAgent).
+const deliverPlanTool: Anthropic.Tool = {
+  name: "deliver_plan",
+  description:
+    "Call this exactly once, as your last step, to submit the finished " +
+    "day plan -- after you've gathered whatever weather/events/places " +
+    "information you need. Do not write a plain-text answer instead of " +
+    "calling this.",
+  input_schema: {
+    type: "object",
+    properties: {
+      reasoning: {
+        type: "string",
+        description:
+          "1-2 sentences tying the plan to today's actual weather and the user's mood/energy/budget/time window.",
+      },
+      stops: {
+        type: "array",
+        description: "2-3 concrete stops (fewer if the time window is short), in chronological order.",
+        items: {
+          type: "object",
+          properties: {
+            name: { type: "string", description: "The real, specific name of the place or event." },
+            time: { type: "string", description: "Rough clock time, e.g. '6:00pm'." },
+            reason: { type: "string", description: "1-2 sentences on why this stop fits." },
+            sourceType: { type: "string", enum: ["place", "event"] },
+            address: { type: "string" },
+            mapsUrl: {
+              type: "string",
+              description: "The Google Maps link for this place, if your tool results included one.",
+            },
+            imageUrl: {
+              type: "string",
+              description: "An image URL for this stop, only if one was actually returned by your tools.",
+            },
+            rating: { type: "number", description: "Star rating out of 5, if available." },
+            openNow: { type: "boolean", description: "Whether it's open now, if that was available." },
+          },
+          required: ["name", "time", "reason", "sourceType"],
+        },
+      },
+      backup: {
+        type: "object",
+        description: "One backup option, for if a stop is closed or weather changes.",
+        properties: {
+          name: { type: "string" },
+          reason: { type: "string" },
+          mapsUrl: { type: "string" },
+        },
+        required: ["name", "reason"],
+      },
+    },
+    required: ["reasoning", "stops", "backup"],
+  },
+};
+
+const TOOLS: Anthropic.Tool[] = [weatherTool, eventsTool, placesTool, deliverPlanTool];
 
 // Builds the tool-name -> function map for one request, closing over
 // that request's `location` so getWeather/findPlaces use the right
-// coordinates without any shared global state.
+// coordinates without any shared global state. deliver_plan isn't here
+// -- it's handled specially in askAgent's loop instead of being "run."
 function buildToolFunctions(location: Location) {
   return {
     get_weather: () => getWeather(location),
@@ -252,20 +407,29 @@ suggest fewer stops (even just 1-2) rather than cramming in 3. If the \
 user is planning around a location further from home (e.g. a day trip), \
 factor in that travel there and back also eats into their time window.
 
-Always structure your final answer as:
-1. A short (1-2 sentence) explanation of the plan's reasoning, tied to \
-today's actual weather, the user's stated mood/energy/budget, AND their \
-available time window.
-2. 2-3 concrete stops (fewer if the time window is short), each with a \
-rough time (e.g. "6:00pm") reflecting the user's actual window. Each \
-stop must be a specific named place or event returned by your tools \
+Each stop must be a specific named place or event returned by your tools \
 (e.g. "A.M. Craft coffee" or "Farmers Market at St. James Park"), never \
-a generic category like "a local cafe" or a bare link.
-3. One labeled backup option, for if a stop is closed or weather changes.
+a generic category like "a local cafe". Carry over whatever details your \
+tools actually gave you for that stop -- address, Google Maps link, \
+rating, open-now status, image -- into deliver_plan's fields. Don't \
+invent details your tools didn't return.
 
-Keep the tone warm and casual, like a friend who knows the area -- not \
-a corporate itinerary. Never mention your tools by name (e.g. "find_places") \
-in your answer -- write as if you already know the area.`;
+Keep reasoning and reason fields warm and casual, like a friend who \
+knows the area -- not a corporate itinerary. Never mention your tools \
+by name (e.g. "find_places") in any text field.
+
+This is a one-shot request -- you are NOT in a conversation, and there \
+is no way for the user to see or answer a clarifying question. Asking \
+one is a dead end that wastes the request. If anything is ambiguous \
+(e.g. "this weekend" -- just pick Saturday, all day, unless the user's \
+own wording narrows it down further), silently pick the most reasonable \
+interpretation yourself and build the plan around it. Never mention the \
+ambiguity or your assumption to the user.
+
+deliver_plan is the ONLY valid way to end your turn. A plain-text \
+response -- including a question, a clarification request, or "let me \
+know if..." -- is not an acceptable final answer under any \
+circumstances. If you're ever unsure what to assume, guess and move on.`;
 }
 
 export function buildPrompt(
@@ -283,7 +447,8 @@ export function buildPrompt(
     day: "numeric",
   }); // e.g. "Monday, July 20, 2026"
   return (
-    `Today is ${today}. Help me plan my day.\n` +
+    `Today's date is ${today}. Build a plan for the time window below -- ` +
+    `it may describe today or a different near-future day (e.g. "this weekend").\n` +
     `Location: ${location.label}\n` +
     `Mood: ${mood}\n` +
     `Energy level: ${energy}\n` +
@@ -296,7 +461,7 @@ export function buildPrompt(
 export async function askAgent(
   userMessage: string,
   location: Location = DEFAULT_LOCATION
-): Promise<string> {
+): Promise<DayPlan> {
   const toolFunctions = buildToolFunctions(location);
   const messages: Anthropic.MessageParam[] = [{ role: "user", content: userMessage }];
 
@@ -304,48 +469,66 @@ export async function askAgent(
   while (true) {
     const response = await client.messages.create({
       model: "claude-haiku-4-5-20251001",
-      max_tokens: 800,
+      max_tokens: 1500,
       system: buildSystemPrompt(location),
       tools: TOOLS,
       messages,
     });
 
-    // stop_reason tells us WHY Claude stopped generating. Anything
-    // other than "tool_use" means Claude is done -- exit the loop and
-    // return its answer.
+    // stop_reason tells us WHY Claude stopped generating. We're always
+    // expecting "tool_use" here -- either a data-gathering tool, or the
+    // deliver_plan tool that ends the loop. If Claude ignores
+    // instructions and writes plain text instead, we still return
+    // something sane rather than crashing the API route.
     if (response.stop_reason !== "tool_use") {
       const block = response.content[0];
-      return block.type === "text" ? block.text : "";
+      const text = block.type === "text" ? block.text : "Sorry, I couldn't put together a plan.";
+      return { reasoning: text, stops: [], backup: { name: "", reason: "" } };
     }
 
     // Claude wants at least one tool run. Record its request in the
     // conversation history first.
     messages.push({ role: "assistant", content: response.content });
 
-    // A single response can ask for more than one tool call (e.g.
-    // weather AND events in the same turn), so we handle all of them
-    // before looping back to Claude.
-    const toolResults: Anthropic.ToolResultBlockParam[] = [];
-    for (const block of response.content) {
-      if (block.type === "tool_use") {
+    // deliver_plan is Claude's final answer, not a real tool -- if it's
+    // in this response, grab its input as the finished plan and stop.
+    // (We don't bother sending a tool_result back for it since there's
+    // nothing left for Claude to do.)
+    const deliverBlock = response.content.find(
+      (block) => block.type === "tool_use" && block.name === "deliver_plan"
+    );
+    if (deliverBlock && deliverBlock.type === "tool_use") {
+      return deliverBlock.input as DayPlan;
+    }
+
+    // Otherwise, this response asked for one or more *real* tools (e.g.
+    // weather AND places in the same turn). Run them concurrently with
+    // Promise.all instead of one at a time -- they're independent API
+    // calls, so there's no reason to make the user wait for each one
+    // sequentially when Claude requests several in the same turn.
+    const toolUseBlocks = response.content.filter(
+      (block): block is Anthropic.ToolUseBlock => block.type === "tool_use"
+    );
+    const toolResults: Anthropic.ToolResultBlockParam[] = await Promise.all(
+      toolUseBlocks.map(async (block) => {
         // Each tool function has its own input shape; Claude's
         // tool_use.input is untyped at compile time (same as Python's
         // **block.input).
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const toolFunction = toolFunctions[block.name as keyof typeof toolFunctions] as any;
         const result = await toolFunction(block.input);
-        toolResults.push({
-          type: "tool_result",
+        return {
+          type: "tool_result" as const,
           tool_use_id: block.id,
           content: result,
-        });
-      }
-    }
+        };
+      })
+    );
     messages.push({ role: "user", content: toolResults });
 
     // Loop back: Claude sees the tool result(s) and decides again --
-    // ask for another tool, or finish. We don't know in advance how
-    // many times this will happen, which is why it's a `while (true)`
-    // instead of a fixed number of steps.
+    // ask for another tool, call deliver_plan, or (rarely) neither. We
+    // don't know in advance how many times this will happen, which is
+    // why it's a `while (true)` instead of a fixed number of steps.
   }
 }

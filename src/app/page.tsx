@@ -6,6 +6,8 @@
 "use client";
 
 import { useState } from "react";
+import type { DayPlan } from "@/lib/agent";
+import { PlanView } from "@/components/PlanView";
 
 export default function Home() {
   // useState gives this component a piece of memory that survives
@@ -18,23 +20,34 @@ export default function Home() {
   const [social, setSocial] = useState("solo");
   const [budget, setBudget] = useState("free");
   const [timeWindow, setTimeWindow] = useState("");
-  const [answer, setAnswer] = useState("");
+  const [plan, setPlan] = useState<DayPlan | null>(null);
+  const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault(); // stop the browser's default "reload the page" form behavior
     setLoading(true);
-    setAnswer("");
+    setPlan(null);
+    setError("");
 
-    const response = await fetch("/api/plan", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ location, mood, energy, social, budget, timeWindow }),
-    });
-    const data = await response.json();
+    try {
+      const response = await fetch("/api/plan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ location, mood, energy, social, budget, timeWindow }),
+      });
+      const data = await response.json();
 
-    setAnswer(data.answer);
-    setLoading(false);
+      if (!response.ok) {
+        setError(data.error ?? "Something went wrong. Please try again.");
+      } else {
+        setPlan(data.plan);
+      }
+    } catch {
+      setError("Couldn't reach the server. Check your connection and try again.");
+    } finally {
+      setLoading(false);
+    }
   }
 
   return (
@@ -131,11 +144,13 @@ export default function Home() {
           </button>
         </form>
 
-        {answer && (
-          <div className="mt-8 whitespace-pre-wrap rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 p-5 text-black dark:text-zinc-50">
-            {answer}
+        {error && (
+          <div className="mt-8 rounded-md border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950 p-4 text-sm text-red-800 dark:text-red-200">
+            {error}
           </div>
         )}
+
+        {plan && <PlanView plan={plan} />}
       </main>
     </div>
   );
