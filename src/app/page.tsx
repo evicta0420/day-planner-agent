@@ -12,6 +12,7 @@ export default function Home() {
   // between re-renders. Calling setMood(...) updates `mood` AND tells
   // React to re-render this component with the new value -- that's
   // what makes typing into the input actually show up on screen.
+  const [location, setLocation] = useState("San Jose, CA 95117");
   const [mood, setMood] = useState("");
   const [energy, setEnergy] = useState("medium");
   const [social, setSocial] = useState("solo");
@@ -28,7 +29,7 @@ export default function Home() {
     const response = await fetch("/api/plan", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ mood, energy, social, budget, timeWindow }),
+      body: JSON.stringify({ location, mood, energy, social, budget, timeWindow }),
     });
     const data = await response.json();
 
@@ -45,6 +46,18 @@ export default function Home() {
         </p>
 
         <form onSubmit={handleSubmit} className="mt-8 flex flex-col gap-5">
+          <label className="flex flex-col gap-1">
+            <span className="text-sm font-medium text-black dark:text-zinc-50">
+              Where do you want to plan around today?
+            </span>
+            <input
+              value={location}
+              onChange={(e) => setLocation(e.target.value)}
+              placeholder="e.g. San Jose, CA or San Francisco"
+              className="rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-black dark:text-zinc-50"
+            />
+          </label>
+
           <label className="flex flex-col gap-1">
             <span className="text-sm font-medium text-black dark:text-zinc-50">
               How are you feeling right now?
